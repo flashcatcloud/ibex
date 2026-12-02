@@ -146,43 +146,32 @@ func MarkDoneStatus(id, clock int64, host, status, stdout, stderr string, edgeAl
 		})
 	}
 
-	count, err := TableRecordCount(TaskHostDoing{}.TableName(), "id=? and host=? and clock=?", id, host, clock)
-	if err != nil {
-		return err
-	}
-
-	if count == 0 {
-		// 如果是timeout了，后来任务执行完成之后，结果又上来了，stdout和stderr最好还是存库，让用户看到
-		count, err = TableRecordCount(tht(id), "id=? and host=? and status=?", id, host, "timeout")
-		if err != nil {
-			return err
-		}
-
-		if count == 1 {
-			return DB().Table(tht(id)).Where("id=? and host=?", id, host).Updates(map[string]interface{}{
-				"status": status,
-				"stdout": stdout,
-				"stderr": stderr,
-			}).Error
-		}
-		return nil
-	}
-
 	return DB().Transaction(func(tx *gorm.DB) error {
-		err = tx.Table(tht(id)).Where("id=? and host=?", id, host).Updates(map[string]interface{}{
-			"status": status,
-			"stdout": stdout,
-			"stderr": stderr,
-		}).Error
-		if err != nil {
-			return err
+		// Match the lock order in RunWaitingHosts. SQLite serializes writes and
+		// needs the first statement to be a write to avoid a read-to-write upgrade.
+		if tx.Dialector.Name() != "sqlite" {
+			if err := tx.Table(tht(id)).Where("id=? and host=?", id, host).
+				Select("id").Clauses(clause.Locking{Strength: "UPDATE"}).Find(&TaskHost{}).Error; err != nil {
+				return err
+			}
 		}
 
-		if err = tx.Where("id=? and host=?", id, host).Delete(&TaskHostDoing{}).Error; err != nil {
-			return err
+		assignment := tx.Where("id=? and host=? and clock=?", id, host, clock).Delete(&TaskHostDoing{})
+		if assignment.Error != nil {
+			return assignment.Error
 		}
 
-		return nil
+		result := tx.Table(tht(id)).Where("id=? and host=?", id, host)
+		updates := map[string]interface{}{"stdout": stdout, "stderr": stderr}
+		if assignment.RowsAffected > 0 {
+			updates["status"] = status
+			return result.Updates(updates).Error
+		}
+		if status == "timeout" {
+			// A repeated timeout scan must not erase logs from a late report.
+			return nil
+		}
+		return result.Where("status=?", "timeout").Updates(updates).Error
 	})
 }
 
